@@ -1,0 +1,19 @@
+{
+  "name": "@getremio/plugins",
+  "version": "0.0.1",
+  "private": true,
+  "description": "The Remio plugin registry: reviewed, pinned community plugins published to remio.hoshizukimio.moe/plugins.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "add": "node scripts/add.ts",
+    "bump": "node scripts/bump.ts",
+    "build": "node scripts/build.ts",
+    "validate": "node scripts/validate.ts",
+    "submit": "node scripts/submit.ts",
+    "test": "node --test \"scripts/**/*.test.ts\""
+  }
+}

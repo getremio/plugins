@@ -1,0 +1,333 @@
+import { parseTranslations, type ListingTranslations } from "./translations.ts";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { githubOwner } from "./repository.ts";
+import { parseMedia } from "./media.ts";
+import { isRecordDate, isRecordTimestamp, RECORD_DATE_FORMAT, recordTime } from "./dates.ts";
+
+/** One file in plugins/. Humans edit categories and listing; the bot writes the rest. */
+export interface PluginRecord {
+  id: string;
+  artifact: PluginArtifact;
+  repository: {
+    url: string;
+    /** Present only when npm provenance proves which commit built the tarball. */
+    commit?: string;
+  };
+  categories: string[];
+  submittedAt: string;
+  /** GitHub login of whoever opened the submission issue. */
+  submittedBy?: string;
+  /** When the first reviewed version was approved and listed. Updates keep it. */
+  publishedAt: string;
+  /** When the pinned version was approved. Updates move it. */
+  reviewedAt: string;
+  /** Per-field overrides for metadata from the pinned remio-plugin.json. */
+  listing?: PluginListingOverrides;
+}
+
+export interface PluginListingOverrides {
+  translations?: ListingTranslations;
+  name?: string;
+  description?: string;
+  icon?: string;
+  media?: string[];
+}
+
+export const RECORDS_DIR = fileURLToPath(new URL("../../plugins", import.meta.url));
+
+const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const PACKAGE_PATTERN = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/;
+const INTEGRITY_PATTERN = /^sha512-[A-Za-z0-9+/]+=*$/;
+const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
+const RECORD_KEYS = [
+  "id",
+  "artifact",
+  "repository",
+  "categories",
+  "submittedAt",
+  "submittedBy",
+  "publishedAt",
+  "reviewedAt",
+  "listing",
+] as const;
+
+export function parseRecord(raw: unknown, knownCategories: Set<string>): PluginRecord {
+  const problems: string[] = [];
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("record must be a JSON object");
+  }
+  const value = raw as Record<string, unknown>;
+  for (const key of Object.keys(value)) {
+    if (!(RECORD_KEYS as readonly string[]).includes(key)) problems.push(`unknown field "${key}"`);
+  }
+  const str = (key: string, pattern?: RegExp): string | undefined => {
+    const field = value[key];
+    if (field === undefined) return undefined;
+    if (typeof field !== "string" || field.length === 0) {
+      problems.push(`${key} must be a non-empty string`);
+      return undefined;
+    }
+    if (pattern && !pattern.test(field)) problems.push(`${key} "${field}" is malformed`);
+    return field;
+  };
+  const required = (key: string, pattern?: RegExp): string => {
+    const field = str(key, pattern);
+    if (field === undefined && value[key] === undefined) problems.push(`${key} is required`);
+    return field ?? "";
+  };
+
+  const id = required("id", ID_PATTERN);
+  let artifact: PluginArtifact;
+  try {
+    artifact = parseArtifact(value.artifact);
+  } catch (error) {
+    problems.push(String(error));
+  }
+  const submittedAt = required("submittedAt");
+  const publishedAt = required("publishedAt");
+  const reviewedAt = required("reviewedAt");
+  const submittedBy = str("submittedBy");
+  for (const key of ["submittedAt", "publishedAt", "reviewedAt"]) {
+    if (value[key] !== undefined && !isRecordDate(value[key]))
+      problems.push(`${key} must be ${RECORD_DATE_FORMAT}`);
+  }
+
+  let repository: PluginRecord["repository"];
+  if (value.repository === undefined) problems.push("repository is required");
+  if (value.repository !== undefined) {
+    const repo = value.repository as Record<string, unknown>;
+    if (typeof repo !== "object" || repo === null || typeof repo.url !== "string") {
+      problems.push("repository must be an object with a url");
+    } else {
+      if (!/^https:\/\/\S+$/.test(repo.url)) problems.push("repository.url must be an https URL");
+      if (
+        repo.commit !== undefined &&
+        (typeof repo.commit !== "string" || !COMMIT_PATTERN.test(repo.commit))
+      ) {
+        problems.push("repository.commit must be a 40-character SHA");
+      }
+      for (const key of Object.keys(repo)) {
+        if (key !== "url" && key !== "commit") problems.push(`unknown field "repository.${key}"`);
+      }
+      repository = {
+        url: repo.url,
+        ...(typeof repo.commit === "string" ? { commit: repo.commit } : {}),
+      };
+    }
+  }
+
+  if (repository && githubOwner(repository.url)?.toLowerCase() !== id.split("/")[0])
+    problems.push("id owner must match repository owner");
+
+  const categories = Array.isArray(value.categories) ? (value.categories as unknown[]) : [];
+  if (!Array.isArray(value.categories) || categories.length === 0)
+    problems.push("categories must list at least one category");
+  for (const category of categories) {
+    if (typeof category !== "string" || !knownCategories.has(category))
+      problems.push(`unknown category "${String(category)}"`);
+  }
+  if (new Set(categories).size !== categories.length) problems.push("categories must not repeat");
+
+  let listing: PluginListingOverrides | undefined;
+  if (value.listing !== undefined) {
+    const raw = value.listing as Record<string, unknown>;
+    if (typeof raw !== "object" || raw === null) {
+      problems.push("listing must be an object");
+    } else {
+      listing = {};
+      if (raw.translations !== undefined) {
+        try { listing.translations = parseTranslations(raw.translations); }
+        catch (error) { problems.push(`listing.${(error as Error).message}`); }
+      }
+      if (raw.name !== undefined) {
+        if (typeof raw.name !== "string" || !raw.name.trim())
+          problems.push("listing.name must be a non-empty string");
+        else listing.name = raw.name;
+      }
+      if (raw.description !== undefined) {
+        if (typeof raw.description !== "string" || !raw.description.trim())
+          problems.push("listing.description must be a non-empty string");
+        else listing.description = raw.description;
+      }
+      if (raw.icon !== undefined) {
+        if (typeof raw.icon !== "string" || !/^https:\/\/\S+\.png$/i.test(raw.icon))
+          problems.push("listing.icon must be an https PNG URL");
+        else listing.icon = raw.icon;
+      }
+      if (raw.media !== undefined) {
+        try { listing.media = parseMedia(raw.media); }
+        catch (error) { problems.push(`listing.${(error as Error).message}`); }
+      }
+      for (const key of Object.keys(raw)) {
+        if (!["name", "description", "icon", "media", "translations"].includes(key))
+          problems.push(`unknown field "listing.${key}"`);
+      }
+    }
+  }
+
+  if (problems.length > 0) throw new Error(problems.join("; "));
+  return {
+    id,
+    artifact: artifact!,
+    repository: repository!,
+    categories: categories as string[],
+    submittedAt,
+    ...(submittedBy ? { submittedBy } : {}),
+    publishedAt,
+    reviewedAt,
+    ...(listing ? { listing } : {}),
+  };
+}
+
+const RECORD_DATES = ["submittedAt", "publishedAt", "reviewedAt"] as const;
+
+/**
+ * Date rules across a change, against the record as listed on main (absent for a new record):
+ * submission and first listing times never change, and every date the change writes carries the time.
+ */
+export function recordDateProblems(record: PluginRecord, listed: Record<string, unknown> | undefined): string[] {
+  const problems: string[] = [];
+  for (const key of ["submittedAt", "publishedAt"] as const) {
+    if (listed && listed[key] !== record[key])
+      problems.push(`${key} must stay ${JSON.stringify(listed[key])}; an update moves reviewedAt only`);
+  }
+  for (const key of RECORD_DATES) {
+    if (record[key] !== listed?.[key] && !isRecordTimestamp(record[key]))
+      problems.push(`${key} must be a UTC timestamp, such as ${recordTime()}`);
+  }
+  return problems;
+}
+
+/**
+ * The thing a record lists, so one package or one plugin directory of one repository
+ * is listed once: `package "@omercnet/remio-dracula"` or
+ * `repository "https://github.com/linhmh8/agent-lobby"` (with `/path` for a subdirectory).
+ */
+export function artifactKey(
+  artifact: { kind: "npm"; package: string } | { kind: "git"; remote: string; pluginPath?: string },
+): string {
+  if (artifact.kind === "npm") return `package "${artifact.package}"`;
+  const remote = artifact.remote.toLowerCase().replace(/\.git$/, "");
+  return `repository "${artifact.pluginPath ? `${remote}/${artifact.pluginPath}` : remote}"`;
+}
+
+export function recordPath(id: string, dir = RECORDS_DIR): string {
+  return join(dir, `${id}.json`);
+}
+
+export function readRecords(
+  knownCategories: Set<string>, dir = RECORDS_DIR,
+  onProblem?: (id: string, error: Error) => void,
+): PluginRecord[] {
+  const files = readdirSync(dir, { recursive: true })
+    .map((name) => String(name).replaceAll("\\", "/"))
+    .filter((name) => name.endsWith(".json"))
+    .sort();
+  const records: PluginRecord[] = [];
+  const problems: string[] = [];
+  for (const file of files) {
+    try {
+      const record = parseRecord(
+        JSON.parse(readFileSync(join(dir, file), "utf8")),
+        knownCategories,
+      );
+      if (`${record.id}.json` !== file)
+        throw new Error(`file name must match id "${record.id}"`);
+      records.push(record);
+    } catch (error) {
+      if (onProblem) onProblem(file.slice(0, -5), error as Error);
+      else problems.push(`${file}: ${(error as Error).message}`);
+    }
+  }
+  const ids = new Map<string, number>();
+  const artifacts = new Map<string, number>();
+  for (const record of records) {
+    ids.set(record.id, (ids.get(record.id) ?? 0) + 1);
+    const key = artifactKey(record.artifact);
+    artifacts.set(key, (artifacts.get(key) ?? 0) + 1);
+  }
+  for (const [id, count] of ids)
+    if (count > 1) problems.push(`id "${id}" is listed ${count} times`);
+  for (const [key, count] of artifacts)
+    if (count > 1) problems.push(`${key} is listed ${count} times`);
+  if (!onProblem && problems.length > 0) throw new Error(problems.join("\n"));
+  if (!onProblem) return records;
+  return records.filter((record) => {
+    const key = artifactKey(record.artifact);
+    if (ids.get(record.id)! > 1 || artifacts.get(key)! > 1) {
+      onProblem(record.id, new Error(`${key} is listed ${artifacts.get(key)} times`));
+      return false;
+    }
+    return true;
+  });
+}
+
+export function serializeRecord(record: PluginRecord): string {
+  const ordered: Record<string, unknown> = {};
+  for (const key of RECORD_KEYS) if (record[key] !== undefined) ordered[key] = record[key];
+  return `${JSON.stringify(ordered, null, 2)}\n`;
+}
+
+export function writeRecord(record: PluginRecord, dir = RECORDS_DIR): string {
+  const path = recordPath(record.id, dir);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, serializeRecord(record));
+  return path;
+}
+
+export type PluginArtifact =
+  | { kind: "npm"; package: string; version: string; resolved: string; integrity: string }
+  | { kind: "git"; remote: string; commit: string; tag?: string; pluginPath?: string };
+
+export function parseArtifact(raw: unknown): PluginArtifact {
+  if (!raw || typeof raw !== "object") throw new Error("artifact is required");
+  const artifact = raw as Record<string, unknown>;
+  if (artifact.kind === "npm") {
+    if (typeof artifact.package !== "string" || !PACKAGE_PATTERN.test(artifact.package))
+      throw new Error("artifact.package is malformed");
+    if (
+      typeof artifact.version !== "string" ||
+      !/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(artifact.version)
+    )
+      throw new Error("artifact.version must be exact");
+    if (typeof artifact.integrity !== "string" || !INTEGRITY_PATTERN.test(artifact.integrity))
+      throw new Error(`integrity "${artifact.integrity}" is malformed`);
+    if (typeof artifact.resolved !== "string" || !/^https:\/\/\S+$/.test(artifact.resolved))
+      throw new Error("artifact.resolved must be an https URL");
+    return {
+      kind: "npm",
+      package: artifact.package,
+      version: artifact.version,
+      resolved: artifact.resolved,
+      integrity: artifact.integrity,
+    };
+  }
+  if (artifact.kind === "git") {
+    if (
+      typeof artifact.remote !== "string" ||
+      !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\.git)?$/.test(artifact.remote)
+    )
+      throw new Error("artifact.remote must be a GitHub repository URL");
+    if (typeof artifact.commit !== "string" || !COMMIT_PATTERN.test(artifact.commit))
+      throw new Error("artifact.commit must be a full SHA");
+    if (artifact.tag !== undefined &&
+      (typeof artifact.tag !== "string" || !artifact.tag || artifact.tag.startsWith("-")))
+      throw new Error("artifact.tag must be a non-empty tag");
+    if (
+      artifact.pluginPath !== undefined &&
+      (typeof artifact.pluginPath !== "string" ||
+        artifact.pluginPath.split(/[\\/]/).some((p) => !p || p === ".." || p === "."))
+    )
+      throw new Error("artifact.pluginPath must be a relative directory");
+    return {
+      kind: "git",
+      remote: artifact.remote,
+      commit: artifact.commit,
+      ...(typeof artifact.tag === "string" ? { tag: artifact.tag } : {}),
+      ...(typeof artifact.pluginPath === "string" ? { pluginPath: artifact.pluginPath } : {}),
+    };
+  }
+  throw new Error("unsupported artifact kind");
+}
